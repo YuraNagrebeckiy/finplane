@@ -213,5 +213,36 @@ console.log("Server:", code);
   check("duplicate event ids are rejected", dup.status === "error" && dup.stage === "validate_misc", JSON.stringify(dup));
 }
 
+
+// 17. moodboards: pins merge by id, validation, image storage
+{
+  const none4 = () => ({ goals: none(), loans: none(), budgetLogs: none(), giftLists: none(), giftItems: none(), celebEvents: none(), celebSeen: none(), balanceFixes: none(), boardPins: none(), fields: [] });
+  const pin = (id, extra) => Object.assign({ id, key: "goal:g1", kind: "note", x: 10, y: 20, w: 40, text: "идея" }, extra || {});
+  const b = createBackend(code); const R = seed(b);
+  const r1 = b.post({ ...base(), boardPins: [pin("bp1")], updatedAt: 2000, clientId: "A", baseRev: R, changes: { ...none4(), boardPins: { upsert: ["bp1"], remove: [] } } });
+  b.post({ ...base(), boardPins: [pin("bp1"), pin("bpA", { text: "от A" })], updatedAt: 3000, clientId: "A", baseRev: r1.updatedAt, changes: { ...none4(), boardPins: { upsert: ["bpA"], remove: [] } } });
+  b.post({ ...base(), boardPins: [pin("bp1"), pin("bpB", { kind: "img", imgId: "bi_abcd1", text: undefined })], updatedAt: 3100, clientId: "B", baseRev: r1.updatedAt, changes: { ...none4(), boardPins: { upsert: ["bpB"], remove: [] } } });
+  check("pins added on two devices are both kept", b.state().boardPins.map(x => x.id).sort().join() === "bp1,bpA,bpB", b.state().boardPins.map(x => x.id).join());
+  const bad = b.post({ ...base(), boardPins: [pin("bpX", { kind: "video" })], updatedAt: 4000, clientId: "A", baseRev: b.get({ ts: 1 }).updatedAt });
+  check("a pin of unknown kind is rejected at validate_misc", bad.status === "error" && bad.stage === "validate_misc", JSON.stringify(bad));
+  const bad2 = b.post({ ...base(), boardPins: [pin("bpY", { kind: "img", imgId: "x" })], updatedAt: 4100, clientId: "A", baseRev: b.get({ ts: 1 }).updatedAt });
+  check("an image pin needs a valid image id", bad2.status === "error" && bad2.stage === "validate_misc", JSON.stringify(bad2));
+  const img = "data:image/jpeg;base64," + "A".repeat(90000);
+  const up = b.post({ boardImage: { id: "bi_abcd1", data: img }, clientId: "A" });
+  check("an image is stored in parts", up.status === "ok" && up.boardImage.parts === 3, JSON.stringify(up));
+  const rev0 = b.get({ ts: 1 }).updatedAt;
+  const got = b.get({ boardimg: "bi_abcd1" });
+  check("the image comes back exactly", got.exists === true && got.data === img, got.exists + " " + (got.data || "").length);
+  check("meta request returns only existence and size", b.get({ boardimg: "bi_abcd1", meta: 1 }).chars === img.length && b.get({ boardimg: "bi_abcd1", meta: 1 }).data === undefined, "");
+  check("unknown image: exists=false", b.get({ boardimg: "bi_nope99" }).exists === false, "");
+  check("the image upload did not touch the state revision", b.get({ ts: 1 }).updatedAt === rev0, "");
+  const big = b.post({ boardImage: { id: "bi_big01", data: "data:image/jpeg;base64," + "A".repeat(170000) }, clientId: "A" });
+  check("an oversized image is refused", big.status === "error" && big.stage === "board_image", JSON.stringify(big).slice(0, 160));
+  const notimg = b.post({ boardImage: { id: "bi_txt01", data: "hello" }, clientId: "A" });
+  check("something that is not an image is refused", notimg.status === "error", JSON.stringify(notimg).slice(0, 120));
+  b.post({ boardImage: { id: "bi_abcd1", data: "data:image/png;base64,QUJD" }, clientId: "A" });
+  check("re-uploading the same id replaces it", b.get({ boardimg: "bi_abcd1" }).data === "data:image/png;base64,QUJD", "");
+}
+
 console.log(failed ? "\n" + failed + " FAILED" : "\nAll server sync tests passed");
 process.exit(failed ? 1 : 0);
