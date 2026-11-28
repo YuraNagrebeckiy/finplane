@@ -38,10 +38,11 @@ var MONTHS = ["Январь","Февраль","Март","Апрель","Май"
 function authorize() { getCalendar_(); SpreadsheetApp.getActiveSpreadsheet(); setupMarketData(); finplaneSetupCalendarTrigger_(); }
 
 /** Версия кода: пишется в _Состояние!F1 при каждом сохранении и отдаётся в ?ts=1 — по ней видно, какая версия реально развёрнута. */
-var FINPLANE_VERSION = "2026-11-17-budget-celebrations";
+var FINPLANE_VERSION = "2026-11-22-moodboard";
 function json_(o) { return ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON); }
 
 function doGet(e) {
+  if (e && e.parameter && e.parameter.boardimg) return finplaneBoardImageResponse_(e.parameter);
   if (e && e.parameter && e.parameter.market) return finplaneMarketResponse_(e.parameter);
   var sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(STATE_SHEET);
   if (e && e.parameter && e.parameter.ts) {
@@ -71,7 +72,7 @@ function finplaneHasSyncPayload_(p) {
 
 /** Reject malformed client fields instead of silently converting them to empty data. */
 function finplaneValidateIncomingShape_(incoming) {
-  var arrayFields = ["goals","loans","budgetLogs","giftLists","giftItems","celebEvents","celebSeen","balanceFixes","gameAchievements","trips","forecast","summary","customPlaces"];
+  var arrayFields = ["goals","loans","budgetLogs","giftLists","giftItems","celebEvents","celebSeen","balanceFixes","boardPins","gameAchievements","trips","forecast","summary","customPlaces"];
   arrayFields.forEach(function(key) {
     if (Object.prototype.hasOwnProperty.call(incoming, key) && !Array.isArray(incoming[key])) {
       throw new Error(key + " должен быть массивом");
@@ -176,7 +177,7 @@ function finplaneMergeById_(serverList, incomingList, spec, front) {
 function finplaneMergeBehind_(previous, incoming) {
   var ch = incoming.changes && typeof incoming.changes === "object" && !Array.isArray(incoming.changes) ? incoming.changes : null;
   var p = Object.assign({}, previous, incoming);
-  ["goals", "loans", "budgetLogs", "giftLists", "giftItems", "celebEvents", "celebSeen", "balanceFixes"].forEach(function (k) {
+  ["goals", "loans", "budgetLogs", "giftLists", "giftItems", "celebEvents", "celebSeen", "balanceFixes", "boardPins"].forEach(function (k) {
     var spec = ch ? (ch[k] && typeof ch[k] === "object" ? ch[k] : { upsert: [], remove: [] }) : null;
     p[k] = finplaneMergeById_(previous[k], incoming[k], spec, k === "budgetLogs");
   });
@@ -207,6 +208,14 @@ function doPost(e) {
     if (!incoming || typeof incoming !== "object" || Array.isArray(incoming)) throw new Error("Ожидался JSON-объект");
     errClientId = incoming.clientId != null ? String(incoming.clientId).slice(0, 64) : "";
     errClientUpdatedAt = Number(incoming.updatedAt) || 0;
+
+    // Картинка для мудборда: хранится отдельно от состояния, не меняет версию данных.
+    if (incoming.boardImage && typeof incoming.boardImage === "object") {
+      stage = "board_image";
+      ss = SpreadsheetApp.getActiveSpreadsheet();
+      var storedImage = finplaneStoreBoardImage_(ss, incoming.boardImage);
+      return json_({ status: "ok", requestId: requestId, boardImage: storedImage });
+    }
 
     stage = "open_spreadsheet";
     ss = SpreadsheetApp.getActiveSpreadsheet();
@@ -607,9 +616,39 @@ function finplaneValidateGifts_(p) {
     if (!isFinite(a) || a < 0 || a > 1e9) throw new Error("Подарок #" + (i + 1) + ": некорректная сумма");
   });
 }
+/** Картинки мудбордов: сжатая картинка (data:image…) режется на части и хранится в скрытом листе. */
+var FINPLANE_BOARD_SHEET = "_Мудборд (картинки)";
+var FINPLANE_BOARD_MAX_CHARS = 160000, FINPLANE_BOARD_MAX_IMAGES = 60, FINPLANE_BOARD_CHUNK = 40000;
+function finplaneBoardRows_(ss) {
+  var sh = ss.getSheetByName(FINPLANE_BOARD_SHEET);
+  if (!sh || sh.getLastRow() < 2) return [];
+  return sh.getRange(2, 1, sh.getLastRow() - 1, 5).getValues();
+}
+function finplaneStoreBoardImage_(ss, bi) {
+  var id = String(bi.id || ""), data = String(bi.data || "");
+  if (!/^[A-Za-z0-9_-]{4,64}$/.test(id)) throw new Error("Картинка: некорректный id");
+  if (!/^data:image\/(jpeg|png|webp);base64,/.test(data)) throw new Error("Картинка: ожидался формат data:image");
+  if (data.length > FINPLANE_BOARD_MAX_CHARS) throw new Error("Картинка слишком большая: " + data.length + " символов, максимум " + FINPLANE_BOARD_MAX_CHARS);
+  var rows = finplaneBoardRows_(ss).filter(function (r) { return String(r[0]) !== id; });
+  var ids = Object.create(null); rows.forEach(function (r) { ids[String(r[0])] = true; });
+  if (Object.keys(ids).length >= FINPLANE_BOARD_MAX_IMAGES) throw new Error("Слишком много картинок в мудбордах (максимум " + FINPLANE_BOARD_MAX_IMAGES + ")");
+  var total = Math.ceil(data.length / FINPLANE_BOARD_CHUNK), now = new Date().toISOString();
+  for (var i = 0; i < total; i++) rows.push([id, i, total, data.substr(i * FINPLANE_BOARD_CHUNK, FINPLANE_BOARD_CHUNK), now]);
+  put_(ss, FINPLANE_BOARD_SHEET, [["id", "часть", "всего", "данные", "дата"]].concat(rows));
+  return { id: id, chars: data.length, parts: total };
+}
+function finplaneBoardImageResponse_(params) {
+  var id = String(params.boardimg || "");
+  if (!/^[A-Za-z0-9_-]{4,64}$/.test(id)) return json_({ status: "error", message: "некорректный id" });
+  var parts = finplaneBoardRows_(SpreadsheetApp.getActiveSpreadsheet()).filter(function (r) { return String(r[0]) === id; }).sort(function (a, b) { return Number(a[1]) - Number(b[1]); });
+  if (!parts.length || parts.length !== Number(parts[0][2])) return json_({ status: "ok", id: id, exists: false });
+  var data = parts.map(function (r) { return String(r[3]); }).join("");
+  return json_(params.meta ? { status: "ok", id: id, exists: true, chars: data.length } : { status: "ok", id: id, exists: true, data: data });
+}
+
 /** Поздравления, отметки «просмотрено» и сверки остатков: структура, уникальные id, разумные значения. */
 function finplaneValidateMisc_(p) {
-  ["celebEvents", "celebSeen", "balanceFixes"].forEach(function (k) {
+  ["celebEvents", "celebSeen", "balanceFixes", "boardPins"].forEach(function (k) {
     var v = p[k]; if (v == null) return;
     if (!Array.isArray(v)) throw new Error(k + ": ожидался массив");
     if (v.length > 5000) throw new Error(k + ": слишком много записей");
@@ -618,6 +657,12 @@ function finplaneValidateMisc_(p) {
       if (!it || typeof it !== "object" || it.id == null || String(it.id) === "") throw new Error(k + " #" + (i + 1) + ": нет id");
       if (seen[it.id]) throw new Error(k + ": повторяется id " + it.id);
       seen[it.id] = true;
+      if (k === "boardPins") {
+        var okKind = it.kind === "note" || it.kind === "img";
+        if (!okKind || typeof it.key !== "string" || !it.key || it.key.length > 120 || !isFinite(Number(it.x)) || !isFinite(Number(it.y)) || Math.abs(Number(it.x)) > 500 || Math.abs(Number(it.y)) > 20000) throw new Error("Мудборд #" + (i + 1) + ": некорректная карточка");
+        if (it.kind === "note" && String(it.text == null ? "" : it.text).length > 3000) throw new Error("Мудборд #" + (i + 1) + ": заметка длиннее 3000 символов");
+        if (it.kind === "img" && !/^[A-Za-z0-9_-]{4,64}$/.test(String(it.imgId || ""))) throw new Error("Мудборд #" + (i + 1) + ": некорректный id картинки");
+      }
       if (k === "balanceFixes") {
         var d = Number(it.delta);
         if (!isFinite(d) || Math.abs(d) > 1e9 || (it.kind !== "cash" && it.kind !== "invest")) throw new Error("Сверка #" + (i + 1) + ": некорректные данные");
